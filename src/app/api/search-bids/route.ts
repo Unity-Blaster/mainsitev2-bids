@@ -1,59 +1,47 @@
-import https from 'node:https';
-import { type NextRequest, NextResponse } from 'next/server';
-import { env } from '~/env';
+import https from "node:https";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
+import { type NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 
 // The target URL for the external API.
-const EXTERNAL_API_URL = 'https://bidplus.gem.gov.in/search-bids';
+const EXTERNAL_API_URL = "https://bidplus.gem.gov.in/search-bids";
+const CSRF_TOKEN = "1dbd23a8cf0acfcc1a455387d55f3670";
 const REQUEST_TIMEOUT_MS = 15_000;
+const CACHE_TTL_MS = 60_000;
+const MAX_CACHE_ENTRIES = 200;
 
-// --- REQUEST INTERFACE ---
-/**
- * Defines the structure for the search parameters sent from your Next.js client.
- */
-interface SearchParameters {
-  searchType: string;
-  ministry: string;
-  buyerState: string;
-  organization: string;
-  department: string;
-  bidEndFromMin: string;
-  bidEndToMin: string;
-  page: number;
-  rows?: number;
-}
+const gunzip = promisify(zlib.gunzip);
+const inflate = promisify(zlib.inflate);
 
-// --- RESPONSE INTERFACES ---
-/**
- * Defines the structure for a single bid document in the response array.
- * (Only includes a few key fields for brevity)
- */
-interface BidDocument {
-  id: string;
-  b_bid_number: string[];
-  b_category_name: string[];
-  final_end_date_sort: string[];
-  ba_official_details_minName: string[];
-}
+const gemAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 1,
+});
 
-/**
- * Defines the inner response object containing the documents array and metadata.
- */
-interface InnerResponse {
-  numFound: number;
-  start: number;
-  numFoundExact: boolean;
-  docs: BidDocument[];
-}
+const searchParametersSchema = z.object({
+  searchType: z.string().min(1),
+  ministry: z.string(),
+  buyerState: z.string(),
+  organization: z.string().min(1),
+  department: z.string(),
+  bidEndFromMin: z.string(),
+  bidEndToMin: z.string(),
+  page: z.number().int().positive(),
+  rows: z.number().int().positive().max(100).optional(),
+});
 
-/**
- * Defines the top-level structure of the response from the external API.
- */
 interface BidResponse {
   status: number;
   code: number;
   message: string;
   response: {
-    response: InnerResponse;
+    response: {
+      numFound: number;
+      start: number;
+      numFoundExact: boolean;
+      docs: Record<string, unknown>[];
+    };
   };
   current_page: number;
 }
@@ -61,6 +49,64 @@ interface BidResponse {
 interface HttpResult {
   status: number;
   body: string;
+}
+
+interface CacheEntry {
+  data: BidResponse;
+  expiresAt: number;
+}
+
+class UpstreamHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly payload: Record<string, unknown>,
+  ) {
+    super(
+      typeof payload.message === "string"
+        ? payload.message
+        : "Upstream request failed",
+    );
+  }
+}
+
+const responseCache = new Map<string, CacheEntry>();
+const inFlightRequests = new Map<string, Promise<BidResponse>>();
+
+function getCachedResponse(key: string): BidResponse | null {
+  const entry = responseCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    responseCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCachedResponse(key: string, data: BidResponse) {
+  if (responseCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      responseCache.delete(oldestKey);
+    }
+  }
+  responseCache.set(key, {
+    data,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  });
+}
+
+async function decodeResponseBody(
+  buffer: Buffer,
+  contentEncoding: string | undefined,
+): Promise<string> {
+  const encoding = contentEncoding?.toLowerCase().trim();
+  if (encoding === "gzip") {
+    return (await gunzip(buffer)).toString("utf8");
+  }
+  if (encoding === "deflate") {
+    return (await inflate(buffer)).toString("utf8");
+  }
+  return buffer.toString("utf8");
 }
 
 /**
@@ -76,101 +122,152 @@ function postExternalForm(
     const req = https.request(
       url,
       {
-        method: 'POST',
+        method: "POST",
+        agent: gemAgent,
         headers: {
           ...headers,
-          'Content-Length': String(Buffer.byteLength(body)),
+          "Content-Length": String(Buffer.byteLength(body)),
         },
         timeout: REQUEST_TIMEOUT_MS,
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          resolve({
-            status: res.statusCode ?? 500,
-            body: Buffer.concat(chunks).toString('utf8'),
-          });
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const rawBuffer = Buffer.concat(chunks);
+          void decodeResponseBody(rawBuffer, res.headers["content-encoding"])
+            .then((decoded) => {
+              resolve({
+                status: res.statusCode ?? 500,
+                body: decoded,
+              });
+            })
+            .catch(reject);
         });
       },
     );
 
-    req.on('timeout', () => {
-      req.destroy(new Error(`Upstream request timed out after ${REQUEST_TIMEOUT_MS}ms`));
+    req.on("timeout", () => {
+      req.destroy(
+        new Error(`Upstream request timed out after ${REQUEST_TIMEOUT_MS}ms`),
+      );
     });
-    req.on('error', reject);
+    req.on("error", reject);
     req.write(body);
     req.end();
   });
 }
 
+async function fetchFromGeM(
+  searchParams: z.infer<typeof searchParametersSchema>,
+  csrfToken: string,
+  clientUserAgent: string | null,
+): Promise<BidResponse> {
+  const encodedJsonString = encodeURIComponent(JSON.stringify(searchParams));
+  const externalRequestBody = `payload=${encodedJsonString}&csrf_bd_gem_nk=${encodeURIComponent(csrfToken)}`;
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "X-Requested-With": "XMLHttpRequest",
+    ...(clientUserAgent ? { "User-Agent": clientUserAgent } : {}),
+    Origin: "https://bidplus.gem.gov.in",
+    Referer: "https://bidplus.gem.gov.in/advance-search",
+    Accept: "application/json, text/javascript, */*; q=0.01",
+    "Accept-Encoding": "gzip, deflate",
+    Cookie: `csrf_gem_cookie=${csrfToken};`,
+  };
+
+  const externalResponse = await postExternalForm(
+    EXTERNAL_API_URL,
+    headers,
+    externalRequestBody,
+  );
+
+  if (externalResponse.status < 200 || externalResponse.status >= 300) {
+    throw new UpstreamHttpError(externalResponse.status, {
+      message: "External API request failed",
+      error: externalResponse.body,
+    });
+  }
+
+  let data: BidResponse;
+  try {
+    data = JSON.parse(externalResponse.body) as BidResponse;
+  } catch {
+    throw new UpstreamHttpError(502, {
+      message:
+        "GeM returned a non-JSON response (session/CSRF token may have expired).",
+      error: externalResponse.body.slice(0, 300),
+    });
+  }
+
+  return data;
+}
+
 export async function POST(req: NextRequest) {
   try {
-    // 1. Read the JSON body sent from the Next.js client
-    const searchParams = (await req.json()) as SearchParameters;
-
-    const csrfToken =
-      env.GEM_CSRF_TOKEN ??
-      env.GEM_COOKIE?.match(/(?:^|;\s*)csrf_gem_cookie=([^;]+)/)?.[1];
-
-    if (!csrfToken) {
-      return NextResponse.json(
-        { message: 'GeM session configuration missing (GEM_CSRF_TOKEN / GEM_COOKIE).' },
-        { status: 500 },
-      );
-    }
-
-    // 2. Construct the URL-encoded payload required by the external API
-    const jsonString = JSON.stringify(searchParams);
-    const encodedJsonString = encodeURIComponent(jsonString);
-    const externalRequestBody = `payload=${encodedJsonString}&csrf_bd_gem_nk=${encodeURIComponent(csrfToken)}`;
-
-    // 3. Forward the connected client's User-Agent and send only csrf_gem_cookie
-    // (avoids User-Agent mismatches with browser-bound F5 TS* cookies).
-    const clientUserAgent = req.headers.get('user-agent');
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-      'X-Requested-With': 'XMLHttpRequest',
-      ...(clientUserAgent ? { 'User-Agent': clientUserAgent } : {}),
-      'Origin': 'https://bidplus.gem.gov.in',
-      'Referer': 'https://bidplus.gem.gov.in/advance-search',
-      'Accept': 'application/json, text/javascript, */*; q=0.01',
-      'Cookie': `csrf_gem_cookie=${csrfToken};`,
-    };
-
-    // 4. Make the external HTTPS request
-    const externalResponse = await postExternalForm(
-      EXTERNAL_API_URL,
-      headers,
-      externalRequestBody,
-    );
-
-    if (externalResponse.status < 200 || externalResponse.status >= 300) {
-      return NextResponse.json(
-        { message: 'External API request failed', error: externalResponse.body },
-        { status: externalResponse.status },
-      );
-    }
-
-    // 5. Parse and return the JSON data to the client
-    let data: BidResponse;
+    let rawBody: unknown;
     try {
-      data = JSON.parse(externalResponse.body) as BidResponse;
+      rawBody = await req.json();
     } catch {
       return NextResponse.json(
-        {
-          message: 'GeM returned a non-JSON response (session/CSRF token may have expired).',
-          error: externalResponse.body.slice(0, 300),
-        },
-        { status: 502 },
+        { message: "Invalid JSON request body." },
+        { status: 400 },
       );
     }
 
-    return NextResponse.json(data);
+    const parsed = searchParametersSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          message: "Invalid search parameters.",
+          issues: parsed.error.flatten(),
+        },
+        { status: 400 },
+      );
+    }
+
+    const cacheKey = JSON.stringify(parsed.data);
+    const bypassCache = req.headers.get("x-bypass-cache") === "1";
+
+    if (!bypassCache) {
+      const cached = getCachedResponse(cacheKey);
+      if (cached) {
+        return NextResponse.json(cached, {
+          headers: { "X-Cache": "HIT" },
+        });
+      }
+    }
+
+    let pending = !bypassCache ? inFlightRequests.get(cacheKey) : undefined;
+    if (!pending) {
+      pending = fetchFromGeM(
+        parsed.data,
+        CSRF_TOKEN,
+        req.headers.get("user-agent"),
+      ).finally(() => {
+        if (inFlightRequests.get(cacheKey) === pending) {
+          inFlightRequests.delete(cacheKey);
+        }
+      });
+      inFlightRequests.set(cacheKey, pending);
+    }
+
+    const data = await pending;
+    if (data.status === 1) {
+      setCachedResponse(cacheKey, data);
+    }
+
+    return NextResponse.json(data, {
+      headers: { "X-Cache": "MISS" },
+    });
   } catch (error) {
-    console.error('API Route Error:', error);
+    if (error instanceof UpstreamHttpError) {
+      return NextResponse.json(error.payload, { status: error.status });
+    }
+    console.error("API Route Error:", error);
     return NextResponse.json(
-      { message: 'Internal server error processing request' },
+      { message: "Internal server error processing request" },
       { status: 500 },
     );
   }
