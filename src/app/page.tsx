@@ -15,6 +15,7 @@ import { BidChip, MainHeader } from "~/app/_components/chips";
 type PlantKey = "RSP" | "BSP";
 type SortOption = "default" | "closing-soon" | "newest";
 
+
 interface SearchParameters {
   searchType: string;
   ministry: string;
@@ -71,7 +72,7 @@ interface StoredPlantSnapshot {
 
 type StoredCacheMap = Partial<Record<PlantKey, StoredPlantSnapshot>>;
 
-class NonRetryableError extends Error {}
+class NonRetryableError extends Error { }
 
 const ACTIVE_PLANT_STORAGE_KEY = "gem_active_plant_v1";
 const BIDS_CACHE_STORAGE_KEY = "gem_bids_cache_v1";
@@ -262,7 +263,7 @@ async function fetchPageWithRetry(
         }
         throw new NonRetryableError(
           data.message ||
-            `Received unexpected data structure on page ${searchParams.page}.`,
+          `Received unexpected data structure on page ${searchParams.page}.`,
         );
       }
     } catch (err) {
@@ -520,9 +521,9 @@ export default function App() {
   const isActiveLoading = loading && loadingPlant === activePlant;
   const lastUpdatedText = activeSnapshot?.updatedAt
     ? new Date(activeSnapshot.updatedAt).toLocaleTimeString("en-IN", {
-        hour: "2-digit",
-        minute: "2-digit",
-      })
+      hour: "2-digit",
+      minute: "2-digit",
+    })
     : null;
   const year = new Date().getFullYear();
 
@@ -551,20 +552,18 @@ export default function App() {
                     role="tab"
                     aria-selected={isSelected}
                     onClick={() => handleSelectPlant(plant)}
-                    className={`flex flex-1 cursor-pointer items-center justify-center rounded-xl px-4 py-1.5 text-sm font-semibold whitespace-nowrap transition sm:flex-initial ${
-                      isSelected
-                        ? "bg-indigo-600 text-white shadow-sm dark:bg-indigo-400 dark:text-gray-900"
-                        : "text-gray-700 hover:bg-indigo-50 dark:text-gray-300 dark:hover:bg-gray-900"
-                    }`}
+                    className={`flex flex-1 cursor-pointer items-center justify-center rounded-xl px-4 py-1.5 text-sm font-semibold whitespace-nowrap transition sm:flex-initial ${isSelected
+                      ? "bg-indigo-600 text-white shadow-sm dark:bg-indigo-400 dark:text-gray-900"
+                      : "text-gray-700 hover:bg-indigo-50 dark:text-gray-300 dark:hover:bg-gray-900"
+                      }`}
                   >
                     <span>{PLANT_PRESETS[plant].name}</span>
                     {cachedCount !== undefined && (
                       <span
-                        className={`ml-2 rounded-full px-2 py-0.5 text-xs font-bold ${
-                          isSelected
-                            ? "bg-white/20 text-white dark:bg-gray-900/20 dark:text-gray-900"
-                            : "bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300"
-                        }`}
+                        className={`ml-2 rounded-full px-2 py-0.5 text-xs font-bold ${isSelected
+                          ? "bg-white/20 text-white dark:bg-gray-900/20 dark:text-gray-900"
+                          : "bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300"
+                          }`}
                       >
                         {cachedCount}
                       </span>
@@ -580,11 +579,10 @@ export default function App() {
                 type="button"
                 disabled={isActiveFetched || isActiveLoading}
                 onClick={() => void fetchAllBids(activePlant)}
-                className={`flex flex-1 items-center justify-center px-4 py-2 font-semibold whitespace-nowrap transition duration-150 sm:flex-initial ${
-                  isActiveFetched || isActiveLoading
-                    ? "cursor-default bg-indigo-700/80 dark:bg-indigo-500/80"
-                    : "cursor-pointer hover:bg-indigo-700 dark:hover:bg-indigo-500"
-                }`}
+                className={`flex flex-1 items-center justify-center px-4 py-2 font-semibold whitespace-nowrap transition duration-150 sm:flex-initial ${isActiveFetched || isActiveLoading
+                  ? "cursor-default bg-indigo-700/80 dark:bg-indigo-500/80"
+                  : "cursor-pointer hover:bg-indigo-700 dark:hover:bg-indigo-500"
+                  }`}
               >
                 {isActiveLoading && (
                   <Loader2 className="mr-2 h-4 w-4 shrink-0 animate-spin" />
@@ -673,11 +671,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => setOnlyAmendments((prev) => !prev)}
-              className={`cursor-pointer rounded-2xl border px-3 py-2 text-sm font-medium transition ${
-                onlyAmendments
-                  ? "border-red-500 bg-red-100 text-red-800 dark:border-red-400 dark:bg-red-900 dark:text-red-200"
-                  : "border-gray-300 bg-white text-gray-700 hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-300 dark:hover:bg-gray-800"
-              }`}
+              className={`cursor-pointer rounded-2xl border px-3 py-2 text-sm font-medium transition ${onlyAmendments
+                ? "border-red-500 bg-red-100 text-red-800 dark:border-red-400 dark:bg-red-900 dark:text-red-200"
+                : "border-gray-300 bg-white text-gray-700 hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-300 dark:hover:bg-gray-800"
+                }`}
             >
               Show RA Only
             </button>
