@@ -15,7 +15,6 @@ import { BidChip, MainHeader } from "~/app/_components/chips";
 type PlantKey = "RSP" | "BSP";
 type SortOption = "default" | "closing-soon" | "newest";
 
-
 interface SearchParameters {
   searchType: string;
   ministry: string;
